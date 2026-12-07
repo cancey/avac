@@ -52,7 +52,7 @@ Update 4 December 2026 (AVAC 4.5)
 * simpler check of the parameters, and updated documentation
 
 Update from 18 Aug 2026 (Clemente Gotelli)
-* friction and gravity on steep slopes, and an optional effect of terrain curvature on friction
+* an optional, heuristic correction of friction and gravity on steep slopes (off by default), and an optional effect of terrain curvature on friction
 * conservation of mass, including with adaptive mesh refinement, which did not work properly before
 * maximum depths and velocities recorded at each time step
 * comparison of AVAC with analytical solutions
