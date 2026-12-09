@@ -1,4 +1,5 @@
 # AVAC module version 1.5
+# Last update: 9 December 2026
 import os
 from os.path import expanduser
 import tarfile, re, subprocess, sys, shutil
@@ -551,12 +552,14 @@ def make_output(avac_p, verbosity=False):
 def clean(directory='.'):
     """
     Deletes the files created by a run in directory (default: working directory):
-    *.data, *.o, *.mod, *.log, and the directories _output (results!) and __pycache__.
+    *.data, *.o, *.mod, *.log, the executable xgeoclaw, and the directories _output
+    (results!) and __pycache__.
     The subdirectories are not searched.
     """
     directory = Path(directory)
     files = [f for pattern in ('*.data', '*.o', '*.mod', '*.log') for f in directory.glob(pattern) if f.is_file()]
     files += [f for f in [directory / '.output'] if f.is_file()]   # otherwise make believes that _output is up to date
+    files += [f for f in [directory / 'xgeoclaw'] if f.is_file()]  # recompiled at the next run
     for f in files:
         f.unlink()
     folders = [d for d in (directory / '_output', directory / '__pycache__') if d.is_dir()]
@@ -672,9 +675,56 @@ fn_husquare = lambda q: q[1,:,:]**2+q[2,:,:]**2      # h²(u²+v²)
 fn_extract  = lambda q: np.array((fn_h(q),fn_eta(q))) # (h, eta)
 fn_hu       = lambda q: q[1,:,:]                     # hu
 fn_hv       = lambda q: q[2,:,:]                     # hv
-fn_u        =  lambda q: np.where(q[0,:,:]>0, (q[1,:,:]/q[0,:,:]), 0)  # u
-fn_v        =  lambda q: np.where(q[0,:,:]>0, (q[2,:,:]/q[0,:,:]), 0)  # v    
-fn_velocity =  lambda q: np.where(q[0,:,:]>0, np.sqrt((q[2,:,:]/q[0,:,:])**2+(q[1,:,:]/q[0,:,:])**2), 0)  # v 
+VELOCITY_DEPTH = 0.05   # (m) default of computation['velocity_min_depth']: below it, the speed is set to 0
+
+
+def flow_speed(h, hu, hv, B=None, dx=None, dy=None, terrain=False,
+               h_min=VELOCITY_DEPTH):
+    """
+    Flow speed, with the same rule as the maximum speed of fgmax_values.f90.
+
+    The velocity (u, v) = (hu/h, hv/h) is horizontal.  It is set to 0 where
+    h <= h_min.  If terrain is False, the horizontal speed sqrt(u^2 + v^2) is
+    returned.  If terrain is True, the velocity is projected on the surface
+    of the terrain, and sqrt(u^2 + v^2 + w^2) is returned, with
+    w = u*dB/dx + v*dB/dy; this requires the bed elevation B (B[i, j] at
+    x_i, y_j) and the grid spacings dx, dy.
+    """
+    h, hu, hv = np.asarray(h, float), np.asarray(hu, float), np.asarray(hv, float)
+    wet = h > h_min
+    h_safe = np.where(wet, h, 1.0)
+    u = np.where(wet, hu/h_safe, 0.0)
+    v = np.where(wet, hv/h_safe, 0.0)
+    w = 0.0
+    if terrain:
+        if B is None or dx is None or dy is None:
+            raise ValueError("flow_speed: B, dx and dy are needed with terrain=True")
+        dBdx, dBdy = np.gradient(np.asarray(B, float), dx, dy)
+        w = u*dBdx + v*dBdy
+    return np.sqrt(u**2 + v**2 + w**2)
+
+
+def fgout_speed(fgout, terrain=False, dem=None, h_min=VELOCITY_DEPTH):
+    """
+    Flow speed of an fgout frame (see flow_speed).
+    Input:
+        * fgout: frame read by fgout_grid.read_frame
+        * terrain: False for the horizontal speed, True for the speed projected
+          on the surface of the terrain
+        * dem: bed elevation on the fgout grid (array of the same shape as
+          fgout.h); by default, the topography used by GeoClaw (fgout.B)
+        * h_min: depth (m) below which the speed is set to 0
+    Output: array of speeds (m/s), same shape as fgout.h
+    """
+    dx = fgout.X[1, 0] - fgout.X[0, 0]
+    dy = fgout.Y[0, 1] - fgout.Y[0, 0]
+    B = fgout.B if dem is None else dem
+    return flow_speed(fgout.h, fgout.hu, fgout.hv, B, dx, dy, terrain, h_min)
+
+
+fn_u        = lambda q: flow_speed(q[0,:,:], q[1,:,:], 0*q[1,:,:])*np.sign(q[1,:,:])  # u
+fn_v        = lambda q: flow_speed(q[0,:,:], 0*q[2,:,:], q[2,:,:])*np.sign(q[2,:,:])  # v
+fn_velocity = lambda q: flow_speed(q[0,:,:], q[1,:,:], q[2,:,:])                     # |u| (horizontal)
 
 
 ######################
@@ -1446,6 +1496,7 @@ PARAMETER_RULES = {
         'refinement':  (int, 1, 4),          # number of AMR levels
         'cell_size':   (float, 0.1, 100),    # m
         'dry_limit':   (float, 1e-12, 0.1),  # m
+        'velocity_min_depth': (float, 0, 1), # m
         'cfl_target':  (float, 0.01, 1),
         'cfl_max':     (float, 0.01, 1),
         'friction_static_increase': (float, 0, 0.5),
@@ -1459,7 +1510,8 @@ PARAMETER_RULES = {
     'output': {
         'output_format': ['ascii', 'binary32', 'binary64'],
         'verbosity':     (int, 0, 4),
-        'Language':      ['French', 'English']},
+        'Language':      ['French', 'English'],
+        'fgmax_continuous_recording': bool},
     'animation': {'n_out': (int, 1, 9999), 'variable': ['pressure', 'depth', 'velocity']}}
 
 def check_value(value, rule):
@@ -1497,6 +1549,8 @@ def import_configuration_files(file_name, restore_shx=True):
     computation, rheology = avac_parameters['computation'], avac_parameters['rheology']
     if not problems and computation['cfl_target'] > computation['cfl_max']:
         problems.append("computation.cfl_target should not exceed cfl_max")
+    if not problems and computation.get('velocity_min_depth', VELOCITY_DEPTH) < computation['dry_limit']:
+        problems.append("computation.velocity_min_depth should not be smaller than dry_limit")
 
     # altitude zones
     n_zones = len(rheology['mu']) if isinstance(rheology['mu'], list) else 1
